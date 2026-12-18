@@ -577,6 +577,83 @@ func (s *testSuite) TestResubscribe() {
 	}
 }
 
+// A blocked registration must hold up later replay calls while allowing new subscriptions.
+// No notifications are sent, so replay can only depend on the registration calls returning.
+func (s *testSuite) TestSequentialReplay() {
+	var initial *client
+	firstStarted := make(chan struct{})
+	resume := make(chan struct{}, 1)
+	defer close(resume)
+	registered := make(chan int, 3)
+	onResult := func(string, error) {}
+	for i := 0; i < 2; i++ {
+		i := i
+		Subscribe(s.failover, func(c *client, _ func(string, error)) {
+			if c.serverName == "server1" {
+				initial = c
+				return
+			}
+			if i == 0 {
+				close(firstStarted)
+				<-resume
+			}
+			registered <- i
+		}, onResult)
+	}
+
+	go initial.onError(errors.New("disconnected"))
+	s.wait(firstStarted)
+	// Register on the new client while the first replay call is still blocked.
+	go Subscribe(s.failover, func(c *client, _ func(string, error)) {
+		registered <- 2
+	}, onResult)
+	for _, expected := range []int{2, 0, 1} {
+		select {
+		case id := <-registered:
+			require.Equal(s.T(), expected, id)
+			if id == 2 {
+				resume <- struct{}{}
+			}
+		case <-time.After(2 * time.Second):
+			require.Fail(s.T(), "timeout waiting for registration")
+		}
+	}
+}
+
+// If a replay call triggers another failover, the remaining registrations must only run
+// on the new connection. Run the first replay synchronously to observe its completion.
+func (s *testSuite) TestReplayStopsOnFailover() {
+	initial, counter, err := s.failover.client()
+	require.NoError(s.T(), err)
+	done := make(chan struct{})
+	s.failover.subscriptions = []func(*client, int){
+		func(c *client, _ int) {
+			if c == initial {
+				c.onError(errors.New("disconnected"))
+			}
+		},
+		func(c *client, _ int) {
+			if c == initial {
+				require.Fail(s.T(), "continued replay on a disconnected client")
+			}
+			close(done)
+		},
+	}
+	s.failover.replaySubscriptions(initial, counter, len(s.failover.subscriptions))
+	s.wait(done)
+}
+
+// If a replay call closes the client, no later registration should run.
+func (s *testSuite) TestReplayStopsOnClose() {
+	c, counter, err := s.failover.client()
+	require.NoError(s.T(), err)
+	s.failover.subscriptions = []func(*client, int){
+		func(*client, int) { s.failover.Close() },
+		func(*client, int) { require.Fail(s.T(), "continued replay after close") },
+	}
+	s.failover.replaySubscriptions(c, counter, len(s.failover.subscriptions))
+}
+
 // Tests that all servers fail and we try again from the start. The errors happen due to connection
 // errors.
 func (s *testSuite) TestSubscribeRetryDueToConnectionErrors() {

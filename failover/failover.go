@@ -210,12 +210,30 @@ func (f *Failover[C]) establishConnection() error {
 		if f.opts.OnConnect != nil {
 			go f.opts.OnConnect(server)
 		}
-		for _, subscriptionMethod := range f.subscriptions {
-			go subscriptionMethod(currentClient, currentClientCounter)
+		if len(f.subscriptions) > 0 {
+			// New subscriptions register themselves on the current client.
+			go f.replaySubscriptions(currentClient, currentClientCounter, len(f.subscriptions))
 		}
 		return nil
 	}
 	return ErrClosed
+}
+
+// Replay registrations one at a time so their request timeouts don't all start while waiting
+// for the same connection to become writable. Responses can still arrive asynchronously.
+func (f *Failover[C]) replaySubscriptions(client C, clientCounter, count int) {
+	for i := 0; i < count; i++ {
+		f.mutex.RLock()
+		if f.clientCounter != clientCounter || f.isClosed() {
+			f.mutex.RUnlock()
+			return
+		}
+		subscribe := f.subscriptions[i]
+		f.mutex.RUnlock()
+
+		// A subscription can itself trigger another failover.
+		subscribe(client, clientCounter)
+	}
 }
 
 func (f *Failover[C]) client() (C, int, error) {
@@ -332,7 +350,9 @@ func CallAlwaysFailover[C Client, R any](c *Failover[C], f func(client C) (R, er
 // the notifications going to the `result` callback. If the result callback is called with an error
 // of type FailOverError, failover happens automatically.
 //
-// This subscription call is re-executed on each server that is connected.
+// On each new connection, existing subscriptions are registered sequentially in a background
+// goroutine. Each subscriptionCall should return without waiting for notifications so the next
+// registration can proceed.
 //
 // If the failover client was closed before making the subscription request, `ErrClosed` is
 // returned. The server error is passed as-is to the result callback if the failover client was
