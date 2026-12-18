@@ -15,6 +15,7 @@
 package failover
 
 import (
+	"context"
 	"errors"
 	"math/rand"
 	"sync"
@@ -81,6 +82,14 @@ type Options[C Client] struct {
 	// OnConnect is called when a successful connection is established (when `server.Connect()` ran
 	// without an error).
 	OnConnect func(server *Server[C])
+	// OnReplayStart runs once before the first registration in a non-empty replay. It can
+	// reserve pending work for all subscribers so that an early response cannot signal
+	// completion while later registrations are still queued.
+	//
+	// If it returns a non-nil function, that function runs once after all registration calls
+	// return or when the connection closes, whichever comes first. Responses can still be
+	// pending. Like OnConnect, these callbacks run asynchronously and can overlap other callbacks.
+	OnReplayStart func() func()
 	// OnDisconnect is called when a running server connection is closed. The passed error is hte
 	// error that caused the disconnect.
 	OnDisconnect func(server *Server[C], err error)
@@ -103,8 +112,8 @@ type Failover[C Client] struct {
 	opts *Options[C]
 	// This value is set from `opts.StartIndex()` and never changes.
 	startServerIndex int
-	// mutex covers `lastErr`, `clientCounter`, `currentServerIndex`, `currentClient`, `enableRetry`
-	// and `subscriptions`.
+	// mutex covers `lastErr`, `clientCounter`, `currentServerIndex`, `currentClient`, `enableRetry`,
+	// `subscriptions` and `cancelReplay`.
 	mutex sync.RWMutex
 	// lastErr records the last seen error that triggered a failover. Can be nil.
 	lastErr error
@@ -120,6 +129,7 @@ type Failover[C Client] struct {
 	// start with a retry timeout.
 	enableRetry   bool
 	subscriptions []func(client C, currentClientCounter int)
+	cancelReplay  context.CancelFunc
 
 	manualReconnect chan struct{}
 
@@ -211,28 +221,45 @@ func (f *Failover[C]) establishConnection() error {
 			go f.opts.OnConnect(server)
 		}
 		if len(f.subscriptions) > 0 {
-			// New subscriptions register themselves on the current client.
-			go f.replaySubscriptions(currentClient, currentClientCounter, len(f.subscriptions))
+			replay := f.prepareReplay(currentClient, currentClientCounter)
+			go replay()
 		}
 		return nil
 	}
 	return ErrClosed
 }
 
-// Replay registrations one at a time so their request timeouts don't all start while waiting
-// for the same connection to become writable. Responses can still arrive asynchronously.
-func (f *Failover[C]) replaySubscriptions(client C, clientCounter, count int) {
-	for i := 0; i < count; i++ {
-		f.mutex.RLock()
-		if f.clientCounter != clientCounter || f.isClosed() {
-			f.mutex.RUnlock()
+// prepareReplay takes a snapshot under the mutex write lock. Run the returned function
+// without holding the lock, as a subscription can itself trigger another failover.
+func (f *Failover[C]) prepareReplay(client C, clientCounter int) func() {
+	// The slice is append-only. New subscriptions register themselves on the current client.
+	subscriptions := f.subscriptions
+	ctx, cancel := context.WithCancel(context.Background())
+	f.cancelReplay = cancel
+	return func() {
+		defer cancel()
+		if ctx.Err() != nil {
 			return
 		}
-		subscribe := f.subscriptions[i]
-		f.mutex.RUnlock()
+		if start := f.opts.OnReplayStart; start != nil {
+			if finish := start(); finish != nil {
+				// A registration can trigger failover and block until a new connection is
+				// established. Release the old replay's work as soon as it disconnects.
+				go func() {
+					<-ctx.Done()
+					finish()
+				}()
+			}
+		}
 
-		// A subscription can itself trigger another failover.
-		subscribe(client, clientCounter)
+		// Replay registrations one at a time so their request timeouts don't all start while
+		// waiting for the same connection to become writable. Responses remain asynchronous.
+		for _, subscribe := range subscriptions {
+			if ctx.Err() != nil {
+				return
+			}
+			subscribe(client, clientCounter)
+		}
 	}
 }
 
@@ -273,6 +300,10 @@ func (f *Failover[C]) client() (C, int, error) {
 // callback. `mutex` write lock must be held. `err` is the error that caused the disconnect.
 func (f *Failover[C]) closeCurrentClient(err error) {
 	if f.currentClient != nil {
+		if f.cancelReplay != nil {
+			f.cancelReplay()
+			f.cancelReplay = nil
+		}
 		(*f.currentClient).Close()
 		if f.opts.OnDisconnect != nil {
 			go f.opts.OnDisconnect(f.opts.Servers[f.currentServerIndex], err)
