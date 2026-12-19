@@ -21,6 +21,8 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/BitBoxSwiss/block-client-go/jsonrpc/test"
@@ -226,7 +228,114 @@ func (s *testSuite) TestMethodBlockingClientCancelledCTX() {
 	require.Empty(s.T(), client.pendingRequests)
 }
 
-// MethodBlocking() called on a closed client.
+// Hold the second line until the client has closed the socket. The read loop
+// will see a complete message and exit without encountering a read error.
+type delayedReadConn struct {
+	net.Conn
+	reads  int
+	resume <-chan struct{}
+}
+
+func (c *delayedReadConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.reads++
+	if c.reads == 2 {
+		<-c.resume
+	}
+	return n, err
+}
+
+// A reply before a write failure resolves the request once. Failover must
+// still learn about the dead socket even if the read loop exits cleanly.
+func TestMethodReplyBeforeWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		resume := make(chan struct{})
+		client, err := Connect(&Options{Dial: func() (net.Conn, error) {
+			return &delayedReadConn{Conn: conn, resume: resume}, nil
+		}})
+		require.NoError(t, err)
+		defer client.Close()
+		failures := make(chan error, 2)
+		client.SetOnError(func(err error) { failures <- err })
+
+		done := make(chan error, 1)
+		var replies []string
+		go func() {
+			done <- client.Method(t.Context(), func(response []byte, err error) {
+				replies = append(replies, string(response))
+			}, "method")
+		}()
+
+		// Read just the JSON object, leaving Write blocked on the trailing newline.
+		var request types.Request
+		require.NoError(t, json.NewDecoder(iotest.OneByteReader(peer)).Decode(&request))
+		test.Write(t, peer, &types.Response{
+			JSONRPC: types.JSONRPC,
+			ID:      &request.ID,
+			Result:  test.ToResult("ok"),
+		})
+		synctest.Wait()
+		require.Equal(t, []string{`"ok"`}, replies)
+		require.Empty(t, done)
+
+		test.Write(t, peer, &types.Response{JSONRPC: types.JSONRPC, Method: &request.Method})
+		require.NoError(t, peer.Close())
+		err = <-done
+		close(resume)
+		synctest.Wait()
+		require.NoError(t, err)
+		require.True(t, client.isClosed())
+		require.Len(t, failures, 1)
+		require.ErrorContains(t, <-failures, "failed to write to socket")
+		require.Equal(t, []string{`"ok"`}, replies)
+	})
+}
+
+// A write timeout also interrupts the blocked reader. Only the original
+// socket error should reach failover, even if the handler is replaced.
+func TestSocketFailureReportedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		client, err := Connect(&Options{Dial: func() (net.Conn, error) { return conn, nil }})
+		require.NoError(t, err)
+		failures := make(chan error, 3)
+		client.SetOnError(func(err error) { failures <- err })
+		synctest.Wait()
+
+		var response string
+		err = client.MethodBlocking(t.Context(), &response, "method")
+		require.ErrorContains(t, err, "failed to write to socket")
+		client.SetOnError(func(err error) { failures <- err })
+		synctest.Wait()
+		require.Len(t, failures, 1)
+		require.ErrorIs(t, <-failures, err)
+		require.ErrorIs(t, client.Err(), err)
+	})
+}
+
+// Failover installs its error handler after connecting. A socket failure in
+// that gap must still reach the handler, even if the client is already closed.
+func TestSetOnErrorAfterSocketFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		client, err := Connect(&Options{Dial: func() (net.Conn, error) { return conn, nil }})
+		require.NoError(t, err)
+		require.NoError(t, peer.Close())
+		synctest.Wait()
+		require.True(t, client.isClosed())
+
+		failures := make(chan error, 2)
+		client.SetOnError(func(err error) { failures <- err })
+		synctest.Wait()
+		require.Len(t, failures, 1)
+		require.ErrorContains(t, <-failures, "failed to read from socket")
+	})
+}
+
+// MethodBlocking() on a closed client must return the write error and leave
+// no pending callback for a late reply.
 func (s *testSuite) TestMethodBlockingClientClosedBefore() {
 	client, err := Connect(&Options{
 		Dial: s.dial,
@@ -243,6 +352,7 @@ func (s *testSuite) TestMethodBlockingClientClosedBefore() {
 		"method", "param1", "params2")
 	require.Error(s.T(), err)
 	require.NotErrorIs(s.T(), err, context.Canceled)
+	require.Empty(s.T(), client.pendingRequests)
 }
 
 // Client closed after sending request while waiting for response.

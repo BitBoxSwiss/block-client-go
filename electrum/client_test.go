@@ -17,10 +17,13 @@ package electrum
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/BitBoxSwiss/block-client-go/electrum/types"
@@ -41,6 +44,40 @@ func TestConnectFail(t *testing.T) {
 		},
 	})
 	require.Error(t, err)
+}
+
+// A valid server.version reply cannot establish a usable connection if
+// writing the rest of the handshake fails.
+func TestConnectReplyBeforeWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		var client *Client
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			client, err = Connect(&Options{
+				Dial:            func() (net.Conn, error) { return conn, nil },
+				SoftwareVersion: "testclient",
+				PingInterval:    -1,
+			})
+		}()
+
+		// Reply before consuming the newline so that closing the peer fails Write.
+		var request jsonrpctypes.Request
+		require.NoError(t, json.NewDecoder(iotest.OneByteReader(peer)).Decode(&request))
+		require.Equal(t, "server.version", request.Method)
+		test.Write(t, peer, &jsonrpctypes.Response{
+			JSONRPC: jsonrpctypes.JSONRPC,
+			ID:      &request.ID,
+			Result:  test.ToResult([]string{"testserver", "1.5"}),
+		})
+		synctest.Wait()
+		require.NoError(t, peer.Close())
+		<-done
+		require.Error(t, err)
+		require.Nil(t, client)
+	})
 }
 
 func TestPing(t *testing.T) {

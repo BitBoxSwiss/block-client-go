@@ -108,6 +108,10 @@ func Connect(opts *Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A valid reply can arrive before the handshake write fails.
+	if err := rpc.Err(); err != nil {
+		return nil, err
+	}
 	c.serverVersion = serverVersion
 	rpc.OnNotification(c.onNotification)
 

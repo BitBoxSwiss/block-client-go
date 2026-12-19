@@ -52,12 +52,15 @@ type Client struct {
 	msgIDMu           sync.Mutex
 	pendingRequests   map[int]pendingRequest
 	pendingRequestsMu sync.RWMutex
-	closed            bool
-	closedMu          sync.RWMutex
-	onError           func(error)
-	onErrorMu         sync.RWMutex
 	onNotification    func(method string, params json.RawMessage)
 	onNotificationMu  sync.RWMutex
+
+	// Handler registration can race with the first socket failure.
+	stateMu           sync.RWMutex
+	closed            bool
+	socketErr         error
+	socketErrReported bool
+	onError           func(error)
 }
 
 // Connect creates a new JSON RPC client. It returns an error if the connection fails.
@@ -75,21 +78,28 @@ func Connect(opts *Options) (*Client, error) {
 	return client, nil
 }
 
-// SetOnError defines a callback that is called when there is a processing error in the socket read
-// loop, e.g. a `SocketError` if there was a socket read error, or any other error if a JSON RPC
-// read could not be deserialized or is otherwise invalid.
+// SetOnError registers an asynchronous callback for socket failures and invalid
+// JSON RPC messages. A terminal socket error is delivered once, even if it
+// occurred before the handler was installed.
 func (c *Client) SetOnError(f func(error)) {
-	c.onErrorMu.Lock()
-	defer c.onErrorMu.Unlock()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	c.onError = f
+	c.reportSocketErrorLocked()
+}
+
+func (c *Client) reportSocketErrorLocked() {
+	if c.socketErr != nil && c.onError != nil && !c.socketErrReported {
+		c.socketErrReported = true
+		go c.onError(c.socketErr)
+	}
 }
 
 func (c *Client) fireOnError(err error) {
-	c.onErrorMu.RLock()
-	onError := c.onError
-	defer c.onErrorMu.RUnlock()
-	if onError != nil {
-		go onError(err)
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	if c.onError != nil {
+		go c.onError(err)
 	}
 }
 
@@ -98,12 +108,23 @@ func (c *Client) readLoop() {
 	for !c.isClosed() {
 		line, err := reader.ReadBytes(byte('\n'))
 		if err != nil {
-			c.fireOnError(SocketError(fmt.Errorf("failed to read from socket: %w", err)))
-			c.Close()
+			c.closeWithError(SocketError(fmt.Errorf("failed to read from socket: %w", err)))
 			return
 		}
 		go c.handleResponse(line)
 	}
+}
+
+// A response, a write error and cancellation can race to resolve a request.
+// Only the first to remove it may report the result. Unknown IDs are ignored.
+func (c *Client) takePendingRequest(id int) (pendingRequest, bool) {
+	c.pendingRequestsMu.Lock()
+	defer c.pendingRequestsMu.Unlock()
+	request, ok := c.pendingRequests[id]
+	if ok {
+		delete(c.pendingRequests, id)
+	}
+	return request, ok
 }
 
 func (c *Client) handleResponse(responseBytes []byte) {
@@ -117,15 +138,7 @@ func (c *Client) handleResponse(responseBytes []byte) {
 		}
 		// Handle method response.
 		if resp.ID != nil {
-			c.pendingRequestsMu.Lock()
-			pendingRequest, ok := c.pendingRequests[*resp.ID]
-			// ok is false is the request was never made or if it was canceled/timed out before the
-			// response arrived.
-			if ok {
-				delete(c.pendingRequests, *resp.ID)
-			}
-			c.pendingRequestsMu.Unlock()
-			if ok {
+			if pendingRequest, ok := c.takePendingRequest(*resp.ID); ok {
 				if err := resp.ParseError(); err != nil {
 					pendingRequest.onResponse(nil, err)
 				} else if len(resp.Result) == 0 {
@@ -156,8 +169,9 @@ func (c *Client) nextMsgID() int {
 	return c.msgID
 }
 
-// Method invokes a JSON RPC method. onResponse is called either with the response, or with an error
-// if the context finished (cancelled or timeout).
+// Method invokes a JSON RPC method. If it returns an error, onResponse is never called.
+// Otherwise onResponse is called once with the response or an error, including on
+// cancellation or timeout. The callback may run before Method returns.
 func (c *Client) Method(
 	ctx context.Context,
 	onResponse func([]byte, error),
@@ -194,20 +208,22 @@ func (c *Client) Method(
 	_, err = c.conn.Write(msg)
 	c.writeMu.Unlock()
 	if err != nil {
-		c.Close()
-		return SocketError(fmt.Errorf("failed to write to socket: %w", err))
+		_, pending := c.takePendingRequest(msgID)
+		cancel()
+		writeErr := SocketError(fmt.Errorf("failed to write to socket: %w", err))
+		c.closeWithError(writeErr)
+		if !pending {
+			// The response handler already claimed the request before Write returned.
+			// Only the connection error handler should receive the write failure.
+			return nil
+		}
+		return writeErr
 	}
 
 	// Resolve request abnormally (timeout or cancelled).
 	go func() {
 		<-ctx.Done()
-		c.pendingRequestsMu.Lock()
-		pendingRequest, ok := c.pendingRequests[msgID]
-		if ok {
-			delete(c.pendingRequests, msgID)
-		}
-		c.pendingRequestsMu.Unlock()
-		if ok { // this is false if the request was already resolved successfully.
+		if pendingRequest, ok := c.takePendingRequest(msgID); ok {
 			pendingRequest.onResponse(nil, ctx.Err())
 		}
 	}()
@@ -250,16 +266,28 @@ func (c *Client) MethodBlocking(ctx context.Context, response interface{}, metho
 }
 
 func (c *Client) isClosed() bool {
-	c.closedMu.RLock()
-	defer c.closedMu.RUnlock()
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
 	return c.closed
+}
+
+// Err returns the socket error that closed the connection, or nil if the
+// connection is open or was closed explicitly.
+func (c *Client) Err() error {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.socketErr
 }
 
 // Close closes the connection and shuts down all pending requests. All pending requests will be
 // resolved with an error.
 func (c *Client) Close() {
-	c.closedMu.Lock()
-	defer c.closedMu.Unlock()
+	c.closeWithError(nil)
+}
+
+func (c *Client) closeWithError(err error) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	if c.closed {
 		return
 	}
@@ -273,4 +301,6 @@ func (c *Client) Close() {
 	c.pendingRequestsMu.Unlock()
 
 	c.closed = true
+	c.socketErr = err
+	c.reportSocketErrorLocked()
 }
