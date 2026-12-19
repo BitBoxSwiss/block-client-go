@@ -148,6 +148,56 @@ func TestSuite(t *testing.T) {
 	suite.Run(t, &testSuite{})
 }
 
+// Each client owns a permutation of the configured servers. Creating a
+// second client must leave the caller's and the first client's lists intact.
+func TestShuffleServers(t *testing.T) {
+	a, b, c := &Server[*client]{Name: "a"}, &Server[*client]{Name: "b"}, &Server[*client]{Name: "c"}
+	opts := &Options[*client]{Servers: []*Server[*client]{a, b, c}}
+	first := New(opts)
+	defer first.Close()
+	second := New(opts)
+	defer second.Close()
+	require.Equal(t, []*Server[*client]{a, b, c}, opts.Servers)
+	require.ElementsMatch(t, opts.Servers, first.opts.Servers)
+	require.ElementsMatch(t, opts.Servers, second.opts.Servers)
+	require.NotSame(t, &opts.Servers[0], &first.opts.Servers[0])
+	require.NotSame(t, &first.opts.Servers[0], &second.opts.Servers[0])
+}
+
+// A stable connection drops just before the original round would wrap.
+// Try every other server immediately, then wait before retrying that one.
+func TestStableConnectionRestartsRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var servers []*Server[*client]
+		for _, name := range []string{"a", "b", "c"} {
+			servers = append(servers, &Server[*client]{Name: name, Connect: func() (*client, error) {
+				return &client{serverName: name, close: func() {}}, nil
+			}})
+		}
+		f := New(&Options[*client]{
+			Servers:      servers,
+			StartIndex:   func() int { return 1 },
+			RetryTimeout: 30 * time.Second,
+		})
+		defer f.Close()
+		fail := func(server string, delay time.Duration) {
+			t.Helper()
+			c, _, err := f.client()
+			require.NoError(t, err)
+			require.Equal(t, server, c.serverName)
+			start := time.Now()
+			c.onError(errors.New("disconnected"))
+			require.Equal(t, delay, time.Since(start))
+		}
+		fail("b", 0)
+		fail("c", 0)
+		time.Sleep(5 * time.Minute)
+		fail("a", 0)
+		fail("b", 0)
+		fail("c", 30*time.Second)
+	})
+}
+
 // One server is down and the other connects but fails during replay. Back off
 // once per round, cap the delay and reset it after a stable connection.
 func TestRetryBackoff(t *testing.T) {
