@@ -74,7 +74,7 @@ func (c *failoverClient) HeadersSubscribe(result func(header *types.Header, err 
 type electrumTestsuite struct {
 	suite.Suite
 
-	testCounter int
+	stopCallbacks func()
 
 	server1 atomicVal[*test.Server]
 	server2 atomicVal[*test.Server]
@@ -91,7 +91,6 @@ type electrumTestsuite struct {
 }
 
 func (s *electrumTestsuite) SetupTest() {
-	s.testCounter++
 	s.onConnectCount.Store(0)
 	s.onConnect.set(nil)
 	s.onDisconnectCount.Store(0)
@@ -156,7 +155,15 @@ func (s *electrumTestsuite) SetupTest() {
 		}
 	}
 
-	currentTestCounter := s.testCounter
+	// Disconnect and retry callbacks run asynchronously. Wait for any running
+	// callbacks at teardown and prevent late ones from touching the next test.
+	var callbackMu sync.Mutex
+	stopped := false
+	s.stopCallbacks = func() {
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		stopped = true
+	}
 	s.client = newFailoverClient(&Options[*electrum.Client]{
 		Servers: []*Server[*electrum.Client]{
 			mkServer("server1", s.server1.get().Port),
@@ -167,7 +174,9 @@ func (s *electrumTestsuite) SetupTest() {
 		RetryTimeout: time.Millisecond,
 		OnConnect:    func(server *Server[*electrum.Client]) {},
 		OnDisconnect: func(server *Server[*electrum.Client], err error) {
-			if s.testCounter != currentTestCounter {
+			callbackMu.Lock()
+			defer callbackMu.Unlock()
+			if stopped {
 				return
 			}
 			require.Error(s.T(), err)
@@ -178,7 +187,9 @@ func (s *electrumTestsuite) SetupTest() {
 			}
 		},
 		OnRetry: func(err error) {
-			if s.testCounter != currentTestCounter {
+			callbackMu.Lock()
+			defer callbackMu.Unlock()
+			if stopped {
 				return
 			}
 			onRetry := s.onRetry.get()
@@ -190,6 +201,7 @@ func (s *electrumTestsuite) SetupTest() {
 }
 
 func (s *electrumTestsuite) TearDownTest() {
+	s.stopCallbacks()
 	s.client.Close()
 	s.server1.get().Close()
 	s.server2.get().Close()
@@ -222,7 +234,8 @@ func (s *electrumTestsuite) TestSuccessWithoutfailover() {
 	require.Equal(s.T(), uint32(0), s.onDisconnectCount.Load())
 }
 
-// First server fails, second server works.
+// The first server fails and the second succeeds. The disconnect callback
+// may run after the request returns.
 func (s *electrumTestsuite) TestFailoverOnce() {
 	expectedResponse := []byte("\xaa\xbb\xcc")
 	s.onRequest1.set(func(conn net.Conn, request *jsonrpctypes.Request) *jsonrpctypes.Response {
@@ -260,11 +273,13 @@ func (s *electrumTestsuite) TestFailoverOnce() {
 	require.NoError(s.T(), err)
 	require.Equal(s.T(), expectedResponse, response)
 	require.Equal(s.T(), uint32(2), s.onConnectCount.Load())
-	require.Equal(s.T(), uint32(1), s.onDisconnectCount.Load())
+	require.Eventually(s.T(), func() bool {
+		return s.onDisconnectCount.Load() == 1
+	}, time.Second, time.Millisecond)
 }
 
 // Tests that all servers fail and we try again from the start. The errors happen due to timeouts in
-// method calls, not connection errors.
+// method calls, not connection errors. Wait for all three asynchronous disconnect callbacks.
 func (s *electrumTestsuite) TestRetryDueToTimeouts() {
 	expectedResponse := []byte("\xaa\xbb\xcc")
 	onRequest := func(conn net.Conn, request *jsonrpctypes.Request) *jsonrpctypes.Response {
@@ -317,8 +332,9 @@ func (s *electrumTestsuite) TestRetryDueToTimeouts() {
 	require.NoError(s.T(), err)
 	require.Equal(s.T(), expectedResponse, response)
 	require.Equal(s.T(), uint32(4), s.onConnectCount.Load())
-	require.Equal(s.T(), uint32(2), server1DisconnectCount.Load())
-	require.Equal(s.T(), uint32(1), server2DisconnectCount.Load())
+	require.Eventually(s.T(), func() bool {
+		return server1DisconnectCount.Load() == 2 && server2DisconnectCount.Load() == 1
+	}, time.Second, time.Millisecond)
 	require.Equal(s.T(), uint32(3), s.onDisconnectCount.Load())
 }
 

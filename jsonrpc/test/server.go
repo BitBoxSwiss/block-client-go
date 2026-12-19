@@ -66,12 +66,13 @@ func NewServerUsingPort(t *testing.T, port int) *Server {
 		listener: listener,
 		Port:     listener.Addr().(*net.TCPAddr).Port,
 	}
-	go func() {
+	// Close can race with the first Accept. Keep the wait group active until
+	// the listener can no longer add connections.
+	s.closeWait.Go(func() {
 		for !s.isClosed() {
 			conn, err := listener.Accept()
 			if err == nil {
-				s.closeWait.Add(1)
-				go s.readLoop(t, conn)
+				s.closeWait.Go(func() { s.readLoop(t, conn) })
 
 				s.onNewClientMu.RLock()
 				onNewClient := s.onNewClient
@@ -81,7 +82,7 @@ func NewServerUsingPort(t *testing.T, port int) *Server {
 				}
 			}
 		}
-	}()
+	})
 	return s
 }
 
@@ -99,7 +100,6 @@ func (s *Server) isClosed() bool {
 func (s *Server) readLoop(t *testing.T, conn net.Conn) {
 	t.Helper()
 	defer func() { _ = conn.Close() }()
-	defer s.closeWait.Done()
 	reader := bufio.NewReader(conn)
 	for !s.isClosed() {
 		// Use a timeout to give a chance to shut down the client after Close() is called.
