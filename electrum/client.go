@@ -68,6 +68,26 @@ type Options struct {
 	Dial func() (net.Conn, error)
 }
 
+type scriptHashSubscription struct {
+	callbacks []func(string)
+	// A null Electrum status is the empty string. Nil means the status is unknown.
+	status  *string
+	pending *scriptHashRequest
+}
+
+// Callers share the initial RPC but can cancel their waits independently.
+type scriptHashRequest struct {
+	cancel  context.CancelFunc
+	waiters map[*scriptHashWaiter]struct{}
+}
+
+type scriptHashWaiter struct {
+	onReply        func(string, error)
+	onNotification func(string)
+	retry          func()
+	stopCancel     func() bool
+}
+
 // Client is a high level API access to an Electrum protocol compatible server.  See
 // https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html selecting the
 // `supportedProtocolVersion` currently in use.
@@ -78,8 +98,8 @@ type Client struct {
 	subscriptions   map[string][]func(params json.RawMessage)
 	subscriptionsMu sync.RWMutex
 
-	scriptHashNotificationCallbacks   map[string][]func(string)
-	scriptHashNotificationCallbacksMu sync.RWMutex
+	scriptHashSubscriptions   map[string]*scriptHashSubscription
+	scriptHashSubscriptionsMu sync.Mutex
 
 	onError   func(error)
 	onErrorMu sync.RWMutex
@@ -104,10 +124,10 @@ func Connect(opts *Options) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{
-		opts:                            opts,
-		rpc:                             rpc,
-		subscriptions:                   map[string][]func(params json.RawMessage){},
-		scriptHashNotificationCallbacks: map[string][]func(string){},
+		opts:                    opts,
+		rpc:                     rpc,
+		subscriptions:           map[string][]func(params json.RawMessage){},
+		scriptHashSubscriptions: map[string]*scriptHashSubscription{},
 	}
 
 	serverVersion, err := c.negotiateProtocol()
@@ -120,7 +140,7 @@ func Connect(opts *Options) (*Client, error) {
 		return nil, err
 	}
 	c.serverVersion = serverVersion
-	rpc.OnNotification(c.onNotification)
+	rpc.OnNotificationSync(c.onNotification)
 
 	c.registerNotification("blockchain.scripthash.subscribe", func(params json.RawMessage) {
 		do := func() error {
@@ -133,11 +153,24 @@ func Connect(opts *Options) (*Client, error) {
 			}
 			scriptHash := response[0]
 			status := response[1]
-			c.scriptHashNotificationCallbacksMu.RLock()
-			callbacks := c.scriptHashNotificationCallbacks[scriptHash]
-			c.scriptHashNotificationCallbacksMu.RUnlock()
-			for _, callback := range callbacks {
+			c.scriptHashSubscriptionsMu.Lock()
+			defer c.scriptHashSubscriptionsMu.Unlock()
+			sub := c.scriptHashSubscriptions[scriptHash]
+			if sub == nil {
+				return nil
+			}
+			sub.status = &status
+			for _, callback := range sub.callbacks {
 				go callback(status)
+			}
+			if sub.pending != nil {
+				for waiter := range sub.pending.waiters {
+					if waiter.onNotification != nil {
+						// This caller now has the latest notification to go with the reply.
+						waiter.retry = nil
+						go waiter.onNotification(status)
+					}
+				}
 			}
 			return nil
 		}
@@ -192,10 +225,11 @@ func (c *Client) SetOnError(f func(error)) {
 }
 
 func (c *Client) onNotification(method string, params json.RawMessage) {
+	// Update cached statuses in wire order. Only user callbacks run asynchronously.
 	c.subscriptionsMu.RLock()
 	defer c.subscriptionsMu.RUnlock()
 	for _, cb := range c.subscriptions[method] {
-		go cb(params)
+		cb(params)
 	}
 }
 
@@ -349,19 +383,117 @@ func (c *Client) ScriptHashSubscribe(
 // ScriptHashSubscribeWithReply calls onReply once with the initial status or an error.
 // Notifications are delivered to onNotification and can run before or concurrently
 // with onReply, even when the server sends the reply first.
+//
+// Callers on the same connection share the initial RPC for a script hash.
+// Later callers get the latest known status or a fresh reply if an early
+// notification made that status ambiguous. The context bounds the wait for
+// the initial reply. Successful registrations last until disconnect.
 func (c *Client) ScriptHashSubscribeWithReply(
 	ctx context.Context,
 	scriptHashHex string,
 	onReply func(status string, err error),
 	onNotification func(status string)) {
-	c.scriptHashNotificationCallbacksMu.Lock()
-	c.scriptHashNotificationCallbacks[scriptHashHex] = append(c.scriptHashNotificationCallbacks[scriptHashHex], onNotification)
-	c.scriptHashNotificationCallbacksMu.Unlock()
-	go func() {
-		var status string // A null reply for an unused address leaves status empty.
-		err := c.read(ctx, &status, "blockchain.scripthash.subscribe", scriptHashHex)
-		onReply(status, err)
-	}()
+	c.scriptHashSubscriptionsMu.Lock()
+	defer c.scriptHashSubscriptionsMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		go onReply("", err)
+		return
+	}
+	select {
+	case <-c.rpc.Done():
+		go onReply("", net.ErrClosed)
+		return
+	default:
+	}
+
+	sub := c.scriptHashSubscriptions[scriptHashHex]
+	if sub == nil {
+		sub = &scriptHashSubscription{}
+		c.scriptHashSubscriptions[scriptHashHex] = sub
+	}
+	if sub.pending == nil && sub.status != nil {
+		if onNotification != nil {
+			sub.callbacks = append(sub.callbacks, onNotification)
+		}
+		go onReply(*sub.status, nil)
+		return
+	}
+	if sub.pending == nil {
+		requestCtx, cancel := context.WithCancel(context.Background())
+		sub.pending = &scriptHashRequest{cancel: cancel, waiters: make(map[*scriptHashWaiter]struct{})}
+		go c.subscribeScriptHash(requestCtx, scriptHashHex, sub, sub.pending)
+	}
+
+	request := sub.pending
+	waiter := &scriptHashWaiter{onReply: onReply, onNotification: onNotification}
+	if sub.status != nil {
+		// This caller missed the latest notification. If it still hasn't
+		// received one when a conflicting reply arrives, get a fresh status.
+		waiter.retry = func() {
+			c.ScriptHashSubscribeWithReply(ctx, scriptHashHex, onReply, onNotification)
+		}
+	}
+	request.waiters[waiter] = struct{}{}
+	waiter.stopCancel = context.AfterFunc(ctx, func() {
+		c.scriptHashSubscriptionsMu.Lock()
+		defer c.scriptHashSubscriptionsMu.Unlock()
+		if sub.pending != request {
+			// A successful registration survives its request context.
+			return
+		}
+		delete(request.waiters, waiter)
+		if len(request.waiters) == 0 {
+			request.cancel()
+			c.discardScriptHashRequest(scriptHashHex, sub)
+		}
+		go onReply("", ctx.Err())
+	})
+}
+
+// Keep callbacks from previous subscriptions if a refresh fails.
+func (c *Client) discardScriptHashRequest(hash string, sub *scriptHashSubscription) {
+	sub.pending = nil
+	sub.status = nil
+	if len(sub.callbacks) == 0 {
+		delete(c.scriptHashSubscriptions, hash)
+	}
+}
+
+func (c *Client) subscribeScriptHash(
+	ctx context.Context, hash string, sub *scriptHashSubscription, request *scriptHashRequest,
+) {
+	defer request.cancel()
+	var status string
+	err := c.read(ctx, &status, "blockchain.scripthash.subscribe", hash)
+	c.scriptHashSubscriptionsMu.Lock()
+	defer c.scriptHashSubscriptionsMu.Unlock()
+	if sub.pending != request {
+		// All callers canceled. A new request may already own this hash.
+		return
+	}
+	if err != nil {
+		c.discardScriptHashRequest(hash, sub)
+	} else {
+		sub.pending = nil
+		// A notification can come from an earlier, timed-out subscribe or
+		// reflect a change since this reply. We cannot tell which is newer.
+		if sub.status != nil && *sub.status != status {
+			sub.status = nil
+		} else {
+			sub.status = &status
+		}
+	}
+	for waiter := range request.waiters {
+		waiter.stopCancel()
+		if err == nil && sub.status == nil && waiter.retry != nil {
+			go waiter.retry()
+			continue
+		}
+		if err == nil && waiter.onNotification != nil {
+			sub.callbacks = append(sub.callbacks, waiter.onNotification)
+		}
+		go waiter.onReply(status, err)
+	}
 }
 
 // HeadersSubscribe does the blockchain.headers.subscribe RPC call. The callback is called once with
@@ -377,10 +509,10 @@ func (c *Client) HeadersSubscribe(ctx context.Context, result func(header *types
 	c.registerNotification("blockchain.headers.subscribe", func(params json.RawMessage) {
 		var h [1]types.Header
 		if err := json.Unmarshal(params, &h); err != nil {
-			result(nil, err)
+			go result(nil, err)
 			return
 		}
-		result(&h[0], nil)
+		go result(&h[0], nil)
 	})
 	go func() {
 		var h types.Header
