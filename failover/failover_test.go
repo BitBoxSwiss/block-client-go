@@ -463,6 +463,34 @@ func (s *testSuite) TestSubscribe() {
 	require.Equal(s.T(), 2, counter)
 }
 
+// A failover can take over as soon as the first connection is visible.
+// The subscription that opened it must already be registered for replay.
+func (s *testSuite) TestSubscribeRegistersBeforeExposingConnection() {
+	var snapshots [4]int
+	var readers sync.WaitGroup
+	s.onConnect.set(func(_ uint32, _ string) {
+		// Connect runs under the write lock. Queue readers here so they can
+		// inspect the replay list as soon as Subscribe releases that lock.
+		var started sync.WaitGroup
+		started.Add(len(snapshots))
+		for i := range snapshots {
+			readers.Go(func() {
+				started.Done()
+				s.failover.mutex.RLock()
+				snapshots[i] = len(s.failover.subscriptions)
+				s.failover.mutex.RUnlock()
+			})
+		}
+		started.Wait()
+	})
+
+	Subscribe(s.failover, func(*client, func(string, error)) {}, func(string, error) {})
+	readers.Wait()
+	for _, registered := range snapshots {
+		require.Equal(s.T(), 1, registered)
+	}
+}
+
 // Tests that we failover to another server and resubscribe, as the first server errors.
 func (s *testSuite) TestSubscribeFailoverDueToCallError() {
 	ch := make(chan struct{})

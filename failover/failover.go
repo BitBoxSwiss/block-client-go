@@ -27,7 +27,7 @@ var ErrClosed error = errors.New("closed")
 
 // ErrNoServers is used when no servers are configured, so no connection can be established. It is
 // passed to `OnRetry()`.
-var ErrNoServers error = errors.New("No servers configured.")
+var ErrNoServers error = errors.New("no servers configured")
 
 // FailoverError triggers a failover to another server. Other errors are passed through.
 type FailoverError struct {
@@ -142,7 +142,6 @@ func New[C Client](opts *Options[C]) *Failover[C] {
 			startServerIndex = 0
 		}
 	} else {
-		rand.Seed(time.Now().UnixNano())
 		startServerIndex = rand.Intn(len(opts.Servers))
 	}
 	return &Failover[C]{
@@ -235,6 +234,12 @@ func (f *Failover[C]) client() (C, int, error) {
 
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	return f.clientLocked()
+}
+
+// clientLocked returns the active client, connecting if needed. The caller must
+// hold the write lock so it can also register a subscription on that connection.
+func (f *Failover[C]) clientLocked() (C, int, error) {
 	if f.currentClient != nil {
 		if f.isClosed() {
 			var empty C
@@ -353,15 +358,19 @@ func Subscribe[C Client, R any](
 		})
 	}
 
-	client, clientCounter, err := c.client()
+	// Failover must either replay this subscription or select the new client for
+	// its first call. Keep client selection and registration in one critical section.
+	c.mutex.Lock()
+	client, clientCounter, err := c.clientLocked()
+	if err == nil {
+		c.subscriptions = append(c.subscriptions, subscribe)
+	}
+	c.mutex.Unlock()
 	if err != nil {
 		var empty R
 		result(empty, err)
 		return
 	}
-	c.mutex.Lock()
-	c.subscriptions = append(c.subscriptions, subscribe)
-	c.mutex.Unlock()
 
 	subscribe(client, clientCounter)
 }
