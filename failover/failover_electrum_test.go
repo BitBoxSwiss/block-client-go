@@ -135,6 +135,7 @@ func (s *electrumTestsuite) SetupTest() {
 						return net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
 					},
 					MethodTimeout:   100 * time.Millisecond,
+					RetryDelay:      -1, // Exercise failover on the first timeout.
 					PingInterval:    -1,
 					SoftwareVersion: fmt.Sprintf("testclient for %s", name),
 				})

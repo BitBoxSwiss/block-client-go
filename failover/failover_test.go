@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -145,6 +146,63 @@ func (s *testSuite) TearDownTest() {
 
 func TestSuite(t *testing.T) {
 	suite.Run(t, &testSuite{})
+}
+
+// One server is down and the other connects but fails during replay. Back off
+// once per round, cap the delay and reset it after a stable connection.
+func TestRetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := New(&Options[*client]{
+			Servers: []*Server[*client]{
+				{Connect: func() (*client, error) { return nil, errors.New("offline") }},
+				{Connect: func() (*client, error) { return &client{close: func() {}}, nil }},
+			},
+			StartIndex:   func() int { return 0 },
+			RetryTimeout: 30 * time.Second,
+		})
+		defer f.Close()
+		failRound := func(want time.Duration) {
+			t.Helper()
+			start := time.Now()
+			c, _, err := f.client()
+			require.NoError(t, err)
+			c.onError(errors.New("replay failed"))
+			require.Equal(t, want, time.Since(start))
+		}
+		failRound(30 * time.Second)
+		failRound(time.Minute)
+		time.Sleep(time.Minute)
+		failRound(time.Minute)
+		time.Sleep(5 * time.Minute)
+		failRound(30 * time.Second)
+	})
+}
+
+// Manual reconnect and close interrupt the wait even during an extended backoff.
+func TestInterruptRetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		f := New(&Options[*client]{
+			Servers: []*Server[*client]{{Connect: func() (*client, error) {
+				attempts++
+				return nil, errors.New("offline")
+			}}},
+			RetryTimeout: 30 * time.Second,
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := f.client()
+			done <- err
+		}()
+		time.Sleep(75 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 2, attempts)
+		f.ManualReconnect()
+		synctest.Wait()
+		require.Equal(t, 3, attempts)
+		f.Close()
+		require.ErrorIs(t, <-done, ErrClosed)
+	})
 }
 
 func (s *testSuite) TestSuccessWithoutFailover() {

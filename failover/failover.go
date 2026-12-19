@@ -46,7 +46,11 @@ func isFailoverError(err error) bool {
 	return errors.As(err, &failoverError)
 }
 
-const defaultRetryTimeout = 15 * time.Second
+const (
+	defaultRetryTimeout = 15 * time.Second
+	maxRetryTimeout     = time.Minute
+	retryResetAfter     = 5 * time.Minute
+)
 
 // Client describes which methods a generic client must implement.
 type Client interface {
@@ -75,8 +79,9 @@ type Options[C Client] struct {
 	// to connect to. If `nil`, a random value is used for load balancing. This function will be
 	// called only once.
 	StartIndex func() int
-	// RetryTimeout is the time we wait to retry any server after all servers failed had a
-	// failure. If not specified, defaults to 15s.
+	// RetryTimeout is the initial wait after all servers fail. It defaults to 15s.
+	// The wait doubles each round up to one minute, unless the initial wait is
+	// already longer. A connection lasting five minutes resets the backoff.
 	RetryTimeout time.Duration
 	// OnConnect is called when a successful connection is established (when `server.Connect()` ran
 	// without an error).
@@ -103,8 +108,8 @@ type Failover[C Client] struct {
 	opts *Options[C]
 	// This value is set from `opts.StartIndex()` and never changes.
 	startServerIndex int
-	// mutex covers `lastErr`, `clientCounter`, `currentServerIndex`, `currentClient`, `enableRetry`
-	// and `subscriptions`.
+	// mutex covers `lastErr`, `clientCounter`, `currentServerIndex`, `currentClient`,
+	// `connectedAt`, `retryDelay` and `subscriptions`.
 	mutex sync.RWMutex
 	// lastErr records the last seen error that triggered a failover. Can be nil.
 	lastErr error
@@ -115,10 +120,9 @@ type Failover[C Client] struct {
 	currentServerIndex int
 	// currentClient is the currently active client connection.
 	currentClient *C
-	// enableRetry enables retrying from the beginning if all servers failed. This is a bookkeeping
-	// var and is set to true right after the first connection attempt is made, so that we don't
-	// start with a retry timeout.
-	enableRetry   bool
+	connectedAt   time.Time
+	// retryDelay is zero until the first attempt so we start without waiting.
+	retryDelay    time.Duration
 	subscriptions []func(client C, currentClientCounter int)
 
 	manualReconnect chan struct{}
@@ -157,8 +161,9 @@ func New[C Client](opts *Options[C]) *Failover[C] {
 func (f *Failover[C]) establishConnection() error {
 	for !f.isClosed() {
 		currentServerIndex := f.currentServerIndex
-		if f.enableRetry && currentServerIndex == f.startServerIndex {
-			retryTimeout := f.opts.retryTimeout()
+		if f.retryDelay == 0 {
+			f.retryDelay = f.opts.retryTimeout()
+		} else if currentServerIndex == f.startServerIndex {
 			if f.opts.OnRetry != nil {
 				go f.opts.OnRetry(f.lastErr)
 			}
@@ -176,13 +181,14 @@ func (f *Failover[C]) establishConnection() error {
 				select {
 				case <-f.quitCh:
 					return ErrClosed
-				case <-time.After(retryTimeout):
+				case <-time.After(f.retryDelay):
+					if f.retryDelay > 0 && f.retryDelay < maxRetryTimeout {
+						f.retryDelay = min(2*f.retryDelay, maxRetryTimeout)
+					}
 				case <-f.manualReconnect:
 				}
 			}
-
 		}
-		f.enableRetry = true
 
 		if len(f.opts.Servers) == 0 {
 			f.lastErr = ErrNoServers
@@ -197,6 +203,7 @@ func (f *Failover[C]) establishConnection() error {
 			continue
 		}
 		f.currentClient = &currentClient
+		f.connectedAt = time.Now()
 		currentClientCounter := f.clientCounter
 
 		// If the client produces any error outside of a direct method call (i.e. failing to read
@@ -282,6 +289,11 @@ func (f *Failover[C]) triggerFailover(currentClientCounter int, err error) {
 	// triggered `triggerFailover()` already.
 	if currentClientCounter != f.clientCounter {
 		return
+	}
+	// A handshake may succeed on every server while subscription replay keeps
+	// failing. Reset the delay only after a stable connection.
+	if time.Since(f.connectedAt) >= retryResetAfter {
+		f.retryDelay = f.opts.retryTimeout()
 	}
 	f.closeCurrentClient(err)
 	f.currentServerIndex = (f.currentServerIndex + 1) % len(f.opts.Servers)

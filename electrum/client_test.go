@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,29 @@ func TestConnectFail(t *testing.T) {
 		},
 	})
 	require.Error(t, err)
+}
+
+// A busy handshake must close the socket without repeating server.version.
+func TestConnectBusy(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	require.NoError(t, peer.SetDeadline(time.Now().Add(time.Second)))
+	done := make(chan error, 1)
+	go func() {
+		_, err := Connect(&Options{
+			Dial:            func() (net.Conn, error) { return conn, nil },
+			SoftwareVersion: "testclient",
+		})
+		done <- err
+	}()
+	var request jsonrpctypes.Request
+	reader := json.NewDecoder(peer)
+	require.NoError(t, reader.Decode(&request))
+	require.Equal(t, "server.version", request.Method)
+	busy := json.RawMessage(`{"code":-102,"message":"busy"}`)
+	test.Write(t, peer, &jsonrpctypes.Response{JSONRPC: jsonrpctypes.JSONRPC, ID: &request.ID, Error: &busy})
+	require.ErrorIs(t, reader.Decode(&request), io.EOF)
+	require.EqualError(t, <-done, "busy")
 }
 
 // A valid server.version reply cannot establish a usable connection if
@@ -162,6 +186,156 @@ func (s *clientTestsuite) TearDownTest() {
 
 func TestClient(t *testing.T) {
 	suite.Run(t, &clientTestsuite{})
+}
+
+// net.Pipe lets synctest advance the clock through RPC timeouts and backoff.
+func retryClient(t *testing.T, respond func(net.Conn, string) *jsonrpctypes.Response) *Client {
+	t.Helper()
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	go func() {
+		reader := json.NewDecoder(peer)
+		for {
+			var req jsonrpctypes.Request
+			if err := reader.Decode(&req); err != nil {
+				return
+			}
+			var reply *jsonrpctypes.Response
+			if req.Method == "server.version" {
+				reply = &jsonrpctypes.Response{Result: test.ToResult([]string{"testserver", "1.5"})}
+			} else {
+				reply = respond(peer, req.Method)
+			}
+			if reply != nil {
+				reply.ID, reply.JSONRPC = &req.ID, jsonrpctypes.JSONRPC
+				test.Write(t, peer, reply)
+			}
+		}
+	}()
+	client, err := Connect(&Options{
+		Dial:            func() (net.Conn, error) { return conn, nil },
+		SoftwareVersion: "testclient",
+		MethodTimeout:   time.Second,
+		PingInterval:    -1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	return client
+}
+
+// A busy subscription delays new reads on the same connection. Both types of
+// subscription retry their initial call without duplicating notifications.
+func TestBusySubscriptions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const script = "blockchain.scripthash.subscribe"
+		const headers = "blockchain.headers.subscribe"
+		start := time.Now()
+		var firstHeader time.Time
+		calls := map[string]int{}
+		client := retryClient(t, func(conn net.Conn, method string) *jsonrpctypes.Response {
+			calls[method]++
+			if calls[method] == 1 {
+				if method == headers {
+					firstHeader = time.Now()
+				}
+				busy := json.RawMessage(`{"code":-102,"message":"busy"}`)
+				return &jsonrpctypes.Response{Error: &busy}
+			}
+			notification := &jsonrpctypes.Response{JSONRPC: jsonrpctypes.JSONRPC, Method: &method}
+			if method == script {
+				notification.Params = test.ToResult([]string{"hash", "changed"})
+				test.Write(t, conn, notification)
+				return &jsonrpctypes.Response{Result: test.ToResult(nil)}
+			}
+			notification.Params = test.ToResult([]types.Header{{Height: 11}})
+			test.Write(t, conn, notification)
+			return &jsonrpctypes.Response{Result: test.ToResult(types.Header{Height: 10})}
+		})
+		events := make(chan string, 8)
+		client.ScriptHashSubscribeWithReply(t.Context(), "hash",
+			func(status string, err error) { events <- fmt.Sprintf("reply %q %v", status, err) },
+			func(status string) { events <- status },
+		)
+		synctest.Wait()
+		client.HeadersSubscribe(t.Context(), func(h *types.Header, err error) {
+			if err != nil {
+				events <- err.Error()
+				return
+			}
+			events <- fmt.Sprint(h.Height)
+		})
+		time.Sleep(8 * time.Second)
+		synctest.Wait()
+		require.GreaterOrEqual(t, firstHeader.Sub(start), 2*time.Second)
+		require.Equal(t, map[string]int{script: 2, headers: 2}, calls)
+		close(events)
+		var got []string
+		for event := range events {
+			got = append(got, event)
+		}
+		require.ElementsMatch(t, []string{`reply "" <nil>`, "changed", "10", "11"}, got)
+	})
+}
+
+// A method timeout and a busy reply share a bounded retry budget. Exhaustion
+// reports the final error to the caller and to the failover handler.
+func TestReadRetryLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls []time.Time
+		client := retryClient(t, func(net.Conn, string) *jsonrpctypes.Response {
+			calls = append(calls, time.Now())
+			if len(calls) == 1 {
+				return nil
+			}
+			busy := json.RawMessage(`{"code":-102,"message":"busy"}`)
+			return &jsonrpctypes.Response{Error: &busy}
+		})
+		failures := make(chan error, 3)
+		client.SetOnError(func(err error) { failures <- err })
+		_, err := client.TransactionGet(t.Context(), "tx")
+		synctest.Wait()
+		var rpcErr *jsonrpctypes.RPCError
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, -102, rpcErr.Code)
+		require.EqualError(t, err, "busy")
+		require.Len(t, failures, 1)
+		require.ErrorIs(t, <-failures, err)
+		require.Len(t, calls, 3)
+		require.GreaterOrEqual(t, calls[1].Sub(calls[0]), 3*time.Second)
+		require.GreaterOrEqual(t, calls[2].Sub(calls[1]), 4*time.Second)
+	})
+}
+
+// Pings and broadcasts remain single attempts. A busy ping confirms liveness,
+// and waiting reads must stop promptly on caller cancellation or disconnect.
+func TestBusyPingAndBroadcast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls []string
+		client := retryClient(t, func(_ net.Conn, method string) *jsonrpctypes.Response {
+			calls = append(calls, method)
+			busy := json.RawMessage(`{"code":-102,"message":"busy"}`)
+			return &jsonrpctypes.Response{Error: &busy}
+		})
+		require.NoError(t, client.ping())
+		_, err := client.TransactionBroadcast(t.Context(), "tx")
+		require.EqualError(t, err, "busy")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err = client.RelayFee(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.ScriptHashGetHistory(t.Context(), "hash")
+			done <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, done)
+		client.Close()
+		synctest.Wait()
+		require.Len(t, done, 1)
+		require.ErrorIs(t, <-done, net.ErrClosed)
+		require.Equal(t, []string{"server.ping", "blockchain.transaction.broadcast"}, calls)
+	})
 }
 
 func (s *clientTestsuite) TestScriptHashGetHistory() {
