@@ -113,7 +113,7 @@ func (c *Client) handleResponse(responseBytes []byte) {
 			return err
 		}
 		if resp.JSONRPC != types.JSONRPC {
-			return fmt.Errorf("Unexpected json rpc version: Expected %s, got %s", types.JSONRPC, resp.JSONRPC)
+			return fmt.Errorf("unexpected JSON-RPC version: expected %s, got %s", types.JSONRPC, resp.JSONRPC)
 		}
 		// Handle method response.
 		if resp.ID != nil {
@@ -195,7 +195,7 @@ func (c *Client) Method(
 	c.writeMu.Unlock()
 	if err != nil {
 		c.Close()
-		return SocketError(fmt.Errorf("Failed to write to socket: %w", err))
+		return SocketError(fmt.Errorf("failed to write to socket: %w", err))
 	}
 
 	// Resolve request abnormally (timeout or cancelled).
@@ -244,7 +244,7 @@ func (c *Client) MethodBlocking(ctx context.Context, response interface{}, metho
 		return resp.err
 	}
 	if err := json.Unmarshal(resp.responseBytes, response); err != nil {
-		return fmt.Errorf("Failed to unmarshal response: %v. Error: %w", string(resp.responseBytes), err)
+		return fmt.Errorf("failed to unmarshal response %s: %w", resp.responseBytes, err)
 	}
 	return nil
 }

@@ -27,7 +27,7 @@ var ErrClosed error = errors.New("closed")
 
 // ErrNoServers is used when no servers are configured, so no connection can be established. It is
 // passed to `OnRetry()`.
-var ErrNoServers error = errors.New("No servers configured.")
+var ErrNoServers error = errors.New("no servers configured")
 
 // FailoverError triggers a failover to another server. Other errors are passed through.
 type FailoverError struct {
@@ -142,7 +142,6 @@ func New[C Client](opts *Options[C]) *Failover[C] {
 			startServerIndex = 0
 		}
 	} else {
-		rand.Seed(time.Now().UnixNano())
 		startServerIndex = rand.Intn(len(opts.Servers))
 	}
 	return &Failover[C]{

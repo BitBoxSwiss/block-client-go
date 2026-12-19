@@ -98,7 +98,7 @@ func (s *Server) isClosed() bool {
 
 func (s *Server) readLoop(t *testing.T, conn net.Conn) {
 	t.Helper()
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	defer s.closeWait.Done()
 	reader := bufio.NewReader(conn)
 	for !s.isClosed() {
