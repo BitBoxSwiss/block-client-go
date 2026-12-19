@@ -72,7 +72,7 @@ type Client struct {
 	subscriptions   map[string][]func(params json.RawMessage)
 	subscriptionsMu sync.RWMutex
 
-	scriptHashNotificationCallbacks   map[string][]func(string, error)
+	scriptHashNotificationCallbacks   map[string][]func(string)
 	scriptHashNotificationCallbacksMu sync.RWMutex
 
 	onError   func(error)
@@ -100,7 +100,7 @@ func Connect(opts *Options) (*Client, error) {
 		opts:                            opts,
 		rpc:                             rpc,
 		subscriptions:                   map[string][]func(params json.RawMessage){},
-		scriptHashNotificationCallbacks: map[string][]func(string, error){},
+		scriptHashNotificationCallbacks: map[string][]func(string){},
 		quitCh:                          make(chan struct{}),
 	}
 
@@ -130,7 +130,7 @@ func Connect(opts *Options) (*Client, error) {
 			callbacks := c.scriptHashNotificationCallbacks[scriptHash]
 			c.scriptHashNotificationCallbacksMu.RUnlock()
 			for _, callback := range callbacks {
-				go callback(status, nil)
+				go callback(status)
 			}
 			return nil
 		}
@@ -273,8 +273,21 @@ func (c *Client) ScriptHashSubscribe(
 	ctx context.Context,
 	scriptHashHex string,
 	result func(status string, err error)) {
+	c.ScriptHashSubscribeWithReply(ctx, scriptHashHex, result, func(status string) {
+		result(status, nil)
+	})
+}
+
+// ScriptHashSubscribeWithReply calls onReply once with the initial status or an error.
+// Notifications are delivered to onNotification and can run before or concurrently
+// with onReply, even when the server sends the reply first.
+func (c *Client) ScriptHashSubscribeWithReply(
+	ctx context.Context,
+	scriptHashHex string,
+	onReply func(status string, err error),
+	onNotification func(status string)) {
 	c.scriptHashNotificationCallbacksMu.Lock()
-	c.scriptHashNotificationCallbacks[scriptHashHex] = append(c.scriptHashNotificationCallbacks[scriptHashHex], result)
+	c.scriptHashNotificationCallbacks[scriptHashHex] = append(c.scriptHashNotificationCallbacks[scriptHashHex], onNotification)
 	c.scriptHashNotificationCallbacksMu.Unlock()
 	ctx, cancel := c.timeoutCtx(ctx)
 	err := c.rpc.Method(
@@ -282,23 +295,24 @@ func (c *Client) ScriptHashSubscribe(
 		func(responseBytes []byte, err error) {
 			defer cancel()
 			if err != nil {
-				result("", err)
+				onReply("", err)
 				return
 			}
 			var response *string
 			if err := json.Unmarshal(responseBytes, &response); err != nil {
-				result("", err)
+				onReply("", err)
 				return
 			}
 			if response == nil {
-				result("", nil)
+				onReply("", nil)
 			} else {
-				result(*response, nil)
+				onReply(*response, nil)
 			}
 		},
 		"blockchain.scripthash.subscribe", scriptHashHex)
 	if err != nil {
-		result("", err)
+		cancel()
+		onReply("", err)
 	}
 }
 

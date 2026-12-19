@@ -316,6 +316,44 @@ func (s *clientTestsuite) TestScriptHashSubscribe() {
 	}
 }
 
+// A notification for an already subscribed hash can arrive before the RPC reply.
+// Only the matching request ID should resolve the initial subscription.
+func (s *clientTestsuite) TestScriptHashSubscribeWithReply() {
+	allowReply := make(chan struct{})
+	s.server.OnRequest.Set(func(conn net.Conn, request *jsonrpctypes.Request) *jsonrpctypes.Response {
+		test.Write(s.T(), conn, &jsonrpctypes.Response{
+			JSONRPC: jsonrpctypes.JSONRPC,
+			Method:  &request.Method,
+			Params:  test.ToResult([]string{"hash", "changed"}),
+		})
+		<-allowReply
+		return &jsonrpctypes.Response{
+			JSONRPC: jsonrpctypes.JSONRPC,
+			ID:      &request.ID,
+			Result:  test.ToResult("initial"),
+		}
+	})
+	callbacks := make(chan string, 2)
+	s.client.ScriptHashSubscribeWithReply(context.Background(), "hash",
+		func(status string, err error) { callbacks <- fmt.Sprintf("reply %s %v", status, err) },
+		func(status string) { callbacks <- "notification " + status },
+	)
+	select {
+	case got := <-callbacks:
+		close(allowReply)
+		require.Equal(s.T(), "notification changed", got)
+	case <-time.After(time.Second):
+		close(allowReply)
+		s.T().Fatal("missing notification")
+	}
+	select {
+	case got := <-callbacks:
+		require.Equal(s.T(), "reply initial <nil>", got)
+	case <-time.After(time.Second):
+		s.T().Fatal("missing reply")
+	}
+}
+
 // Tests that the script hash subscription method response can fail.
 func (s *clientTestsuite) TestScriptHashSubscribeFailMethod() {
 	s.server.OnRequest.Set(func(conn net.Conn, request *jsonrpctypes.Request) *jsonrpctypes.Response {
