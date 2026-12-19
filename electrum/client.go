@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/BitBoxSwiss/block-client-go/electrum/types"
 	"github.com/BitBoxSwiss/block-client-go/jsonrpc"
+	jsonrpctypes "github.com/BitBoxSwiss/block-client-go/jsonrpc/types"
 )
 
 // supportedProtocolVersion reports to the servers the minimal supported electrum
@@ -52,8 +54,12 @@ type Options struct {
 	// its name and a version so that server owners can identify what kind of
 	// clients are connected.
 	SoftwareVersion string
-	// MethodTimeout is the duration after method calls time out. If 0, no timeout is applied.
+	// MethodTimeout applies to each RPC attempt. If 0, no timeout is applied.
 	MethodTimeout time.Duration
+	// RetryDelay is the initial delay after a server busy response or method timeout.
+	// Reads and subscriptions retry twice with exponential backoff and jitter.
+	// The default is 2s. A negative delay disables retries.
+	RetryDelay time.Duration
 	// PingInterval is the time between periodic ping requests to the Electrum server. 1m is the
 	// default if not specified. If negative, pinging is disabled. This should be longer than
 	// `MethodTimeout`.
@@ -78,7 +84,8 @@ type Client struct {
 	onError   func(error)
 	onErrorMu sync.RWMutex
 
-	quitCh chan struct{}
+	retryMu    sync.Mutex
+	retryAfter time.Time
 }
 
 // ServerVersion returns the version as reported by the server.
@@ -101,11 +108,11 @@ func Connect(opts *Options) (*Client, error) {
 		rpc:                             rpc,
 		subscriptions:                   map[string][]func(params json.RawMessage){},
 		scriptHashNotificationCallbacks: map[string][]func(string){},
-		quitCh:                          make(chan struct{}),
 	}
 
 	serverVersion, err := c.negotiateProtocol()
 	if err != nil {
+		rpc.Close()
 		return nil, err
 	}
 	// A valid reply can arrive before the handshake write fails.
@@ -154,7 +161,7 @@ func (c *Client) pingLoop() {
 	}
 	for {
 		select {
-		case <-c.quitCh:
+		case <-c.rpc.Done():
 			return
 		case <-time.After(pingInterval):
 			go func() {
@@ -175,8 +182,8 @@ func (c *Client) fireOnError(err error) {
 	}
 }
 
-// SetOnError defines a callback that is called when there is a JSON RPC error. See
-// `jsonrpc.SetOnError`.
+// SetOnError registers a callback for connection failures, invalid notifications
+// and exhausted retries. See `jsonrpc.SetOnError`.
 func (c *Client) SetOnError(f func(error)) {
 	c.onErrorMu.Lock()
 	defer c.onErrorMu.Unlock()
@@ -206,6 +213,66 @@ func (c *Client) timeoutCtx(ctx context.Context) (context.Context, context.Cance
 	return context.WithTimeout(ctx, timeout)
 }
 
+func serverBusy(err error) bool {
+	rpcErr, ok := errors.AsType[*jsonrpctypes.RPCError](err)
+	return ok && rpcErr.Code == -102 // aiorpcX SERVER_BUSY
+}
+
+// Pause new reads on this connection, including requests from other accounts.
+func (c *Client) backoff(attempt int) {
+	delay := c.opts.RetryDelay
+	if delay == 0 {
+		delay = 2 * time.Second
+	}
+	until := time.Now().Add(delay << attempt)
+	c.retryMu.Lock()
+	if until.After(c.retryAfter) {
+		c.retryAfter = until
+	}
+	c.retryMu.Unlock()
+}
+
+func (c *Client) waitForServer(ctx context.Context) error {
+	// Take one snapshot per attempt so other callers cannot postpone it forever.
+	c.retryMu.Lock()
+	delay := time.Until(c.retryAfter)
+	c.retryMu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay + rand.N(delay)/4):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.rpc.Done():
+			return net.ErrClosed
+		}
+	}
+	return ctx.Err()
+}
+
+// read retries only the RPC, so a subscription registers its notification
+// callback once. The caller's context bounds all attempts and waits.
+func (c *Client) read(ctx context.Context, result any, method string, params ...any) error {
+	for attempt := 0; ; attempt++ {
+		if err := c.waitForServer(ctx); err != nil {
+			return err
+		}
+		attemptCtx, cancel := c.timeoutCtx(ctx)
+		err := c.rpc.MethodBlocking(attemptCtx, result, method, params...)
+		cancel()
+		if err == nil || c.opts.RetryDelay < 0 || ctx.Err() != nil {
+			return err
+		}
+		if !serverBusy(err) && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if attempt == 2 {
+			c.fireOnError(err)
+			return err
+		}
+		c.backoff(attempt)
+	}
+}
+
 // negotiateProtocol performs client/server protocol negotiation using the server.version RPC call.
 // ElectrumX will reply with a success only once. Subsequent calls return a "server.version already
 // sent" error. Electrs doesn't enforce the "only once" condition.
@@ -229,9 +296,7 @@ func (c *Client) negotiateProtocol() (ServerVersion, error) {
 // ScriptHashGetHistory does the blockchain.scripthash.get_history RPC call.
 func (c *Client) ScriptHashGetHistory(ctx context.Context, scriptHashHex string) (types.TxHistory, error) {
 	txs := types.TxHistory{}
-	ctx, cancel := c.timeoutCtx(ctx)
-	defer cancel()
-	err := c.rpc.MethodBlocking(ctx, &txs, "blockchain.scripthash.get_history", scriptHashHex)
+	err := c.read(ctx, &txs, "blockchain.scripthash.get_history", scriptHashHex)
 	if err != nil {
 		return nil, err
 	}
@@ -242,9 +307,7 @@ func (c *Client) ScriptHashGetHistory(ctx context.Context, scriptHashHex string)
 // The response is the raw transaction.
 func (c *Client) TransactionGet(ctx context.Context, txHash string) ([]byte, error) {
 	var rawTxHex string
-	ctx, cancel := c.timeoutCtx(ctx)
-	defer cancel()
-	err := c.rpc.MethodBlocking(ctx, &rawTxHex, "blockchain.transaction.get", txHash)
+	err := c.read(ctx, &rawTxHex, "blockchain.transaction.get", txHash)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +323,11 @@ func (c *Client) ping() error {
 	ctx, cancel := c.timeoutCtx(context.Background())
 	defer cancel()
 	err := c.rpc.MethodBlocking(ctx, &response, "server.ping")
+	if serverBusy(err) {
+		// A busy reply still confirms the connection is alive.
+		c.backoff(0)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -289,31 +357,11 @@ func (c *Client) ScriptHashSubscribeWithReply(
 	c.scriptHashNotificationCallbacksMu.Lock()
 	c.scriptHashNotificationCallbacks[scriptHashHex] = append(c.scriptHashNotificationCallbacks[scriptHashHex], onNotification)
 	c.scriptHashNotificationCallbacksMu.Unlock()
-	ctx, cancel := c.timeoutCtx(ctx)
-	err := c.rpc.Method(
-		ctx,
-		func(responseBytes []byte, err error) {
-			defer cancel()
-			if err != nil {
-				onReply("", err)
-				return
-			}
-			var response *string
-			if err := json.Unmarshal(responseBytes, &response); err != nil {
-				onReply("", err)
-				return
-			}
-			if response == nil {
-				onReply("", nil)
-			} else {
-				onReply(*response, nil)
-			}
-		},
-		"blockchain.scripthash.subscribe", scriptHashHex)
-	if err != nil {
-		cancel()
-		onReply("", err)
-	}
+	go func() {
+		var status string // A null reply for an unused address leaves status empty.
+		err := c.read(ctx, &status, "blockchain.scripthash.subscribe", scriptHashHex)
+		onReply(status, err)
+	}()
 }
 
 // HeadersSubscribe does the blockchain.headers.subscribe RPC call. The callback is called once with
@@ -334,26 +382,14 @@ func (c *Client) HeadersSubscribe(ctx context.Context, result func(header *types
 		}
 		result(&h[0], nil)
 	})
-	ctx, cancel := c.timeoutCtx(ctx)
-	err := c.rpc.Method(
-		ctx,
-		func(responseBytes []byte, err error) {
-			defer cancel()
-			if err != nil {
-				result(nil, err)
-				return
-			}
-			var h types.Header
-			if err := json.Unmarshal(responseBytes, &h); err != nil {
-				result(nil, err)
-				return
-			}
-			result(&h, nil)
-		},
-		"blockchain.headers.subscribe")
-	if err != nil {
-		result(nil, err)
-	}
+	go func() {
+		var h types.Header
+		if err := c.read(ctx, &h, "blockchain.headers.subscribe"); err != nil {
+			result(nil, err)
+			return
+		}
+		result(&h, nil)
+	}()
 }
 
 // EstimateFee estimates the fee rate needed to be confirmed within the given number of
@@ -362,9 +398,7 @@ func (c *Client) HeadersSubscribe(ctx context.Context, result func(header *types
 // If the fee rate could not be estimated, an error is returned.
 func (c *Client) EstimateFee(ctx context.Context, number int) (float64, error) {
 	var fee float64
-	ctx, cancel := c.timeoutCtx(ctx)
-	defer cancel()
-	err := c.rpc.MethodBlocking(ctx, &fee, "blockchain.estimatefee", number)
+	err := c.read(ctx, &fee, "blockchain.estimatefee", number)
 	if err != nil {
 		return 0, err
 	}
@@ -378,9 +412,7 @@ func (c *Client) EstimateFee(ctx context.Context, number int) (float64, error) {
 // The value returned is the fee rate in BTC/kB.
 func (c *Client) RelayFee(ctx context.Context) (float64, error) {
 	var fee float64
-	ctx, cancel := c.timeoutCtx(ctx)
-	defer cancel()
-	err := c.rpc.MethodBlocking(ctx, &fee, "blockchain.relayfee")
+	err := c.read(ctx, &fee, "blockchain.relayfee")
 	if err != nil {
 		return 0, err
 	}
@@ -393,6 +425,9 @@ func (c *Client) TransactionBroadcast(ctx context.Context, rawTxHex string) (str
 	ctx, cancel := c.timeoutCtx(ctx)
 	defer cancel()
 	err := c.rpc.MethodBlocking(ctx, &txID, "blockchain.transaction.broadcast", rawTxHex)
+	if serverBusy(err) {
+		c.backoff(0)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -415,9 +450,7 @@ func (c *Client) Headers(ctx context.Context, startHeight int, count int) (*Head
 		Count int    `json:"count"`
 		Max   int    `json:"max"`
 	}
-	ctx, cancel := c.timeoutCtx(ctx)
-	defer cancel()
-	err := c.rpc.MethodBlocking(ctx, &response, "blockchain.block.headers", startHeight, count)
+	err := c.read(ctx, &response, "blockchain.block.headers", startHeight, count)
 	if err != nil {
 		return nil, err
 	}
@@ -453,9 +486,7 @@ type GetMerkleResult struct {
 // GetMerkle does the blockchain.transaction.get_merkle RPC call.
 func (c *Client) GetMerkle(ctx context.Context, txHashHex string, height int) (*GetMerkleResult, error) {
 	var response GetMerkleResult
-	ctx, cancel := c.timeoutCtx(ctx)
-	defer cancel()
-	err := c.rpc.MethodBlocking(ctx, &response, "blockchain.transaction.get_merkle", txHashHex, height)
+	err := c.read(ctx, &response, "blockchain.transaction.get_merkle", txHashHex, height)
 	if err != nil {
 		return nil, err
 	}
@@ -468,6 +499,5 @@ func (c *Client) GetMerkle(ctx context.Context, txHashHex string, height int) (*
 // Close closes the connection and shuts down all pending requests. All pending requests will be
 // resolved with an error.
 func (c *Client) Close() {
-	close(c.quitCh)
 	c.rpc.Close()
 }

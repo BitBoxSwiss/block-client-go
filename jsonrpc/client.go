@@ -57,7 +57,7 @@ type Client struct {
 
 	// Handler registration can race with the first socket failure.
 	stateMu           sync.RWMutex
-	closed            bool
+	done              chan struct{}
 	socketErr         error
 	socketErrReported bool
 	onError           func(error)
@@ -73,6 +73,7 @@ func Connect(opts *Options) (*Client, error) {
 		opts:            opts,
 		pendingRequests: map[int]pendingRequest{},
 		conn:            conn,
+		done:            make(chan struct{}),
 	}
 	go client.readLoop()
 	return client, nil
@@ -265,10 +266,16 @@ func (c *Client) MethodBlocking(ctx context.Context, response interface{}, metho
 	return nil
 }
 
+// Done is closed when the client is closed or the socket fails.
+func (c *Client) Done() <-chan struct{} { return c.done }
+
 func (c *Client) isClosed() bool {
-	c.stateMu.RLock()
-	defer c.stateMu.RUnlock()
-	return c.closed
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // Err returns the socket error that closed the connection, or nil if the
@@ -288,7 +295,7 @@ func (c *Client) Close() {
 func (c *Client) closeWithError(err error) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	if c.closed {
+	if c.isClosed() {
 		return
 	}
 
@@ -300,7 +307,7 @@ func (c *Client) closeWithError(err error) {
 	}
 	c.pendingRequestsMu.Unlock()
 
-	c.closed = true
 	c.socketErr = err
+	close(c.done)
 	c.reportSocketErrorLocked()
 }
