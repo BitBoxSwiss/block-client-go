@@ -112,7 +112,9 @@ func (c *Client) readLoop() {
 			c.closeWithError(SocketError(fmt.Errorf("failed to read from socket: %w", err)))
 			return
 		}
-		go c.handleResponse(line)
+		// Dispatch in wire order so a sequence of notifications can update
+		// connection state before the next message arrives.
+		c.handleResponse(line)
 	}
 }
 
@@ -140,12 +142,13 @@ func (c *Client) handleResponse(responseBytes []byte) {
 		// Handle method response.
 		if resp.ID != nil {
 			if pendingRequest, ok := c.takePendingRequest(*resp.ID); ok {
+				// A callback may block or issue another RPC on this connection.
 				if err := resp.ParseError(); err != nil {
-					pendingRequest.onResponse(nil, err)
+					go pendingRequest.onResponse(nil, err)
 				} else if len(resp.Result) == 0 {
-					pendingRequest.onResponse(nil, fmt.Errorf("unexpected empty result"))
+					go pendingRequest.onResponse(nil, fmt.Errorf("unexpected empty result"))
 				} else {
-					pendingRequest.onResponse(resp.Result, nil)
+					go pendingRequest.onResponse(resp.Result, nil)
 				}
 			}
 		}
@@ -193,6 +196,13 @@ func (c *Client) Method(
 	}
 	msg = append(msg, byte('\n'))
 
+	// All callers of a shared request may have canceled while it was queued.
+	// Skip the write so a replacement request does not go out twice.
+	c.writeMu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.writeMu.Unlock()
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	c.pendingRequestsMu.Lock()
 	c.pendingRequests[msgID] = pendingRequest{
@@ -204,7 +214,6 @@ func (c *Client) Method(
 	}
 	c.pendingRequestsMu.Unlock()
 
-	c.writeMu.Lock()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err = c.conn.Write(msg)
 	c.writeMu.Unlock()
@@ -231,9 +240,21 @@ func (c *Client) Method(
 	return nil
 }
 
-// OnNotification defines a callback that is called when a JSON RPC notification is
-// received. `params` are JSON bytes and should be unmarshalled into the an appropriate type.
+// OnNotification defines an asynchronous callback for JSON RPC notifications.
+// Decode params from JSON into the appropriate type.
 func (c *Client) OnNotification(onNotification func(method string, params json.RawMessage)) {
+	if onNotification == nil {
+		c.OnNotificationSync(nil)
+		return
+	}
+	c.OnNotificationSync(func(method string, params json.RawMessage) {
+		go onNotification(method, params)
+	})
+}
+
+// OnNotificationSync installs a notification handler that runs in wire order
+// on the read loop. It must not block or issue RPCs on this connection.
+func (c *Client) OnNotificationSync(onNotification func(method string, params json.RawMessage)) {
 	c.onNotificationMu.Lock()
 	defer c.onNotificationMu.Unlock()
 	c.onNotification = onNotification

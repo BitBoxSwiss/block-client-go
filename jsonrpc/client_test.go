@@ -228,6 +228,30 @@ func (s *testSuite) TestMethodBlockingClientCancelledCTX() {
 	require.Empty(s.T(), client.pendingRequests)
 }
 
+// If cancellation precedes the write lock becoming available, the request
+// must never hit the pipe. A write would time out and close the connection.
+func TestCanceledQueuedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		client, err := Connect(&Options{Dial: func() (net.Conn, error) { return conn, nil }})
+		require.NoError(t, err)
+		defer client.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		client.writeMu.Lock()
+		go func() {
+			cancel()
+			client.writeMu.Unlock()
+		}()
+		var response string
+		err = client.MethodBlocking(ctx, &response, "method")
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, client.isClosed())
+		require.Empty(t, client.pendingRequests)
+	})
+}
+
 // Hold the second line until the client has closed the socket. The read loop
 // will see a complete message and exit without encountering a read error.
 type delayedReadConn struct {

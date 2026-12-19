@@ -16,7 +16,8 @@ package failover
 
 import (
 	"errors"
-	"math/rand"
+	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -75,9 +76,9 @@ func (s *Server[C]) String() string { return s.Name }
 // Options for the failover client.
 type Options[C Client] struct {
 	Servers []*Server[C]
-	// StartIndex returns an integer in the range `[0, len(Servers))` and defines the first server
-	// to connect to. If `nil`, a random value is used for load balancing. This function will be
-	// called only once.
+	// By default each client shuffles its own copy of Servers once. Setting
+	// StartIndex preserves the supplied order and selects the first server.
+	// It is called once for a nonempty list. An invalid index defaults to zero.
 	StartIndex func() int
 	// RetryTimeout is the initial wait after all servers fail. It defaults to 15s.
 	// The wait doubles each round up to one minute, unless the initial wait is
@@ -105,16 +106,16 @@ func (o *Options[C]) retryTimeout() time.Duration {
 // automatic failover to another server. If all servers fail, there is a retry timeout and all
 // servers are tried again. Subscriptions are automatically re-subscribed on new servers.
 type Failover[C Client] struct {
-	opts *Options[C]
-	// This value is set from `opts.StartIndex()` and never changes.
-	startServerIndex int
-	// mutex covers `lastErr`, `clientCounter`, `currentServerIndex`, `currentClient`,
+	opts Options[C]
+	// mutex covers `lastErr`, `clientCounter`, `roundStart`, `currentServerIndex`, `currentClient`,
 	// `connectedAt`, `retryDelay` and `subscriptions`.
 	mutex sync.RWMutex
 	// lastErr records the last seen error that triggered a failover. Can be nil.
 	lastErr error
 	// clientCounter counts up whenever we connect with a new client. It serves as a client ID.
 	clientCounter int
+	// Returning to this server ends a failed round and starts the retry delay.
+	roundStart int
 	// currentServerIndex is the index of the server in `opts.Servers` that we are attempting to
 	// connect to or are connected to.
 	currentServerIndex int
@@ -134,23 +135,24 @@ type Failover[C Client] struct {
 }
 
 // New creates a new failover client.
-func New[C Client](opts *Options[C]) *Failover[C] {
+func New[C Client](options *Options[C]) *Failover[C] {
+	opts := *options
+	opts.Servers = slices.Clone(opts.Servers)
 	var startServerIndex int
-	if len(opts.Servers) == 0 {
-		// startServerIndex does not apply. We don't return an error here but treat this as a
-		// connection error with retries, as we might want to add functionality to
-		// add/remove/replace servers dynamically.
-	} else if opts.StartIndex != nil {
+	if opts.StartIndex == nil {
+		// Spread reconnects across the remaining servers when a node goes down.
+		rand.Shuffle(len(opts.Servers), func(i, j int) {
+			opts.Servers[i], opts.Servers[j] = opts.Servers[j], opts.Servers[i]
+		})
+	} else if len(opts.Servers) > 0 {
 		startServerIndex = opts.StartIndex()
 		if startServerIndex < 0 || startServerIndex >= len(opts.Servers) {
 			startServerIndex = 0
 		}
-	} else {
-		startServerIndex = rand.Intn(len(opts.Servers))
 	}
 	return &Failover[C]{
 		opts:               opts,
-		startServerIndex:   startServerIndex,
+		roundStart:         startServerIndex,
 		currentServerIndex: startServerIndex,
 		manualReconnect:    make(chan struct{}),
 		quitCh:             make(chan struct{}),
@@ -163,7 +165,7 @@ func (f *Failover[C]) establishConnection() error {
 		currentServerIndex := f.currentServerIndex
 		if f.retryDelay == 0 {
 			f.retryDelay = f.opts.retryTimeout()
-		} else if currentServerIndex == f.startServerIndex {
+		} else if currentServerIndex == f.roundStart {
 			if f.opts.OnRetry != nil {
 				go f.opts.OnRetry(f.lastErr)
 			}
@@ -190,6 +192,7 @@ func (f *Failover[C]) establishConnection() error {
 			}
 		}
 
+		// Treat an empty server list as a connection error with retries.
 		if len(f.opts.Servers) == 0 {
 			f.lastErr = ErrNoServers
 			continue
@@ -291,9 +294,11 @@ func (f *Failover[C]) triggerFailover(currentClientCounter int, err error) {
 		return
 	}
 	// A handshake may succeed on every server while subscription replay keeps
-	// failing. Reset the delay only after a stable connection.
+	// failing. Reset the delay only after a stable connection. Its failure
+	// starts a fresh round so we try all other servers before waiting.
 	if time.Since(f.connectedAt) >= retryResetAfter {
 		f.retryDelay = f.opts.retryTimeout()
+		f.roundStart = f.currentServerIndex
 	}
 	f.closeCurrentClient(err)
 	f.currentServerIndex = (f.currentServerIndex + 1) % len(f.opts.Servers)

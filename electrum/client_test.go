@@ -528,6 +528,250 @@ func (s *clientTestsuite) TestScriptHashSubscribeWithReply() {
 	}
 }
 
+// Only callers that missed the latest conflicting notification need a fresh
+// subscribe. They share that request and all listeners keep receiving updates.
+func TestSharedScriptHashSubscription(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requests := make(chan net.Conn, 4)
+		reply := make(chan string)
+		client := retryClient(t, func(conn net.Conn, method string) *jsonrpctypes.Response {
+			requests <- conn
+			return &jsonrpctypes.Response{Result: test.ToResult(<-reply)}
+		})
+		type replyEvent struct{ caller, status string }
+		replies := make(chan replyEvent, 4)
+		notifications := make(chan string, 10)
+		subscribe := func(name string) {
+			client.ScriptHashSubscribeWithReply(t.Context(), "hash",
+				func(status string, err error) {
+					if err != nil {
+						t.Errorf("unexpected subscription error: %v", err)
+					}
+					replies <- replyEvent{name, status}
+				},
+				func(status string) { notifications <- name + " " + status },
+			)
+		}
+		subscribe("first")
+		conn := <-requests
+		method := "blockchain.scripthash.subscribe"
+		notify := func(status any) {
+			test.Write(t, conn, &jsonrpctypes.Response{
+				JSONRPC: jsonrpctypes.JSONRPC, Method: &method, Params: test.ToResult([]any{"hash", status}),
+			})
+		}
+		notify("initial")
+		require.Equal(t, "first initial", <-notifications)
+		subscribe("second")
+		notify("early")
+		require.ElementsMatch(t, []string{"first early", "second early"}, []string{<-notifications, <-notifications})
+		subscribe("third")
+		subscribe("fourth")
+		synctest.Wait()
+		require.Empty(t, replies)
+		reply <- "initial"
+		synctest.Wait()
+		require.Len(t, replies, 2)
+		require.ElementsMatch(t, []replyEvent{{"first", "initial"}, {"second", "initial"}}, []replyEvent{<-replies, <-replies})
+		require.Len(t, requests, 1)
+		<-requests
+		reply <- "fresh"
+		require.ElementsMatch(t, []replyEvent{{"third", "fresh"}, {"fourth", "fresh"}}, []replyEvent{<-replies, <-replies})
+		subscribe("fifth")
+		require.Equal(t, replyEvent{"fifth", "fresh"}, <-replies)
+
+		notify("new")
+		notify(nil)
+		synctest.Wait()
+		require.Len(t, notifications, 10)
+		subscribe("sixth")
+		require.Equal(t, replyEvent{"sixth", ""}, <-replies)
+		require.Empty(t, requests)
+	})
+}
+
+// A timed-out or canceled subscribe can still send an old notification during
+// backoff or while the replacement write is blocked. A caller that missed it
+// must get a fresh status on conflict.
+func TestScriptHashStatusBeforeRetry(t *testing.T) {
+	for _, scenario := range []string{"timeout", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				first := make(chan net.Conn, 1)
+				readNext := make(chan struct{})
+				client := retryClient(t, func(conn net.Conn, _ string) *jsonrpctypes.Response {
+					if calls.Add(1) == 1 {
+						first <- conn
+						<-readNext
+						return nil
+					}
+					return &jsonrpctypes.Response{Result: test.ToResult("live")}
+				})
+				type reply struct {
+					status string
+					err    error
+				}
+				subscribe := func(ctx context.Context) <-chan reply {
+					result := make(chan reply, 1)
+					client.ScriptHashSubscribeWithReply(ctx, "hash", func(status string, err error) {
+						result <- reply{status, err}
+					}, func(string) {})
+					return result
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				original := subscribe(ctx)
+				conn := <-first
+				if scenario == "timeout" {
+					time.Sleep(time.Second) // Let the first attempt time out.
+				} else {
+					cancel()
+					require.ErrorIs(t, (<-original).err, context.Canceled)
+					// The server is still processing the first request.
+					original = subscribe(t.Context())
+				}
+				synctest.Wait()
+				method := "blockchain.scripthash.subscribe"
+				test.Write(t, conn, &jsonrpctypes.Response{
+					JSONRPC: jsonrpctypes.JSONRPC, Method: &method, Params: test.ToResult([]any{"hash", nil}),
+				})
+				synctest.Wait()
+				require.EqualValues(t, 1, calls.Load())
+				joining := subscribe(t.Context())
+				close(readNext)
+				require.Equal(t, reply{status: "live"}, <-original)
+				require.Equal(t, reply{status: "live"}, <-joining)
+				require.Equal(t, reply{status: "live"}, <-subscribe(t.Context()))
+				require.EqualValues(t, 3, calls.Load())
+			})
+		})
+	}
+}
+
+// A conflict alone should not cause another RPC. If a later caller's refresh
+// fails, the original listener must still receive and cache new notifications.
+func TestScriptHashRefreshFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests int
+		client := retryClient(t, func(conn net.Conn, method string) *jsonrpctypes.Response {
+			requests++
+			if requests == 1 {
+				test.Write(t, conn, &jsonrpctypes.Response{
+					JSONRPC: jsonrpctypes.JSONRPC, Method: &method, Params: test.ToResult([]string{"hash", "early"}),
+				})
+				return &jsonrpctypes.Response{Result: test.ToResult("initial")}
+			}
+			rejected := json.RawMessage(`{"code":1,"message":"rejected"}`)
+			return &jsonrpctypes.Response{Error: &rejected}
+		})
+		replies := make(chan string, 3)
+		notify := make(chan string, 3)
+		subscribe := func(name string) {
+			client.ScriptHashSubscribeWithReply(t.Context(), "hash",
+				func(status string, err error) { replies <- fmt.Sprintf("%q %v", status, err) },
+				func(status string) { notify <- name + " " + status },
+			)
+		}
+		subscribe("first")
+		require.Equal(t, "first early", <-notify)
+		require.Equal(t, `"initial" <nil>`, <-replies)
+		synctest.Wait()
+		require.Equal(t, 1, requests)
+		subscribe("second")
+		require.Equal(t, `"" rejected`, <-replies)
+		client.onNotification("blockchain.scripthash.subscribe", test.ToResult([]string{"hash", "new"}))
+		synctest.Wait()
+		require.Len(t, notify, 1)
+		require.Equal(t, "first new", <-notify)
+		subscribe("third")
+		require.Equal(t, `"new" <nil>`, <-replies)
+		require.Equal(t, 2, requests)
+	})
+}
+
+// Canceling the first caller must leave the other caller's request running.
+// A successful registration survives its request context, until the socket closes.
+func TestSharedScriptHashCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests int
+		reply := make(chan struct{})
+		client := retryClient(t, func(net.Conn, string) *jsonrpctypes.Response {
+			requests++
+			<-reply
+			return &jsonrpctypes.Response{Result: test.ToResult(nil)}
+		})
+		subscribe := func(ctx context.Context) <-chan error {
+			result := make(chan error, 2)
+			client.ScriptHashSubscribe(ctx, "hash", func(_ string, err error) { result <- err })
+			return result
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		first := subscribe(ctx)
+		otherCtx, cancelOther := context.WithCancel(t.Context())
+		other := subscribe(otherCtx)
+		cancel()
+		require.ErrorIs(t, <-first, context.Canceled)
+		close(reply)
+		require.NoError(t, <-other)
+		cancelOther()
+		require.ErrorIs(t, <-subscribe(ctx), context.Canceled)
+		require.NoError(t, <-subscribe(t.Context()))
+		client.onNotification("blockchain.scripthash.subscribe", test.ToResult([]string{"hash", "changed"}))
+		synctest.Wait()
+		require.Empty(t, first)
+		require.Len(t, other, 1)
+		require.Equal(t, 1, requests)
+		client.Close()
+		require.ErrorIs(t, <-subscribe(t.Context()), net.ErrClosed)
+	})
+}
+
+// Canceling all waiters or receiving a terminal RPC error must allow a fresh
+// subscribe on the same connection. A failed call must leave no listener.
+func TestScriptHashSubscriptionRetryAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests int
+		client := retryClient(t, func(net.Conn, string) *jsonrpctypes.Response {
+			requests++
+			switch requests {
+			case 1:
+				return nil
+			case 2:
+				rejected := json.RawMessage(`{"code":1,"message":"rejected"}`)
+				return &jsonrpctypes.Response{Error: &rejected}
+			default:
+				return &jsonrpctypes.Response{Result: test.ToResult("ok")}
+			}
+		})
+		type event struct {
+			status string
+			err    error
+		}
+		events := make(chan event, 6)
+		subscribe := func(ctx context.Context) {
+			client.ScriptHashSubscribe(ctx, "hash", func(status string, err error) {
+				events <- event{status, err}
+			})
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		subscribe(ctx)
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, (<-events).err, context.Canceled)
+		subscribe(t.Context())
+		require.EqualError(t, (<-events).err, "rejected")
+		subscribe(t.Context())
+		require.Equal(t, event{status: "ok"}, <-events)
+		client.onNotification("blockchain.scripthash.subscribe", test.ToResult([]string{"hash", "changed"}))
+		synctest.Wait()
+		require.Equal(t, 3, requests)
+		require.Len(t, events, 1)
+		require.Equal(t, event{status: "changed"}, <-events)
+	})
+}
+
 // Tests that the script hash subscription method response can fail.
 func (s *clientTestsuite) TestScriptHashSubscribeFailMethod() {
 	s.server.OnRequest.Set(func(conn net.Conn, request *jsonrpctypes.Request) *jsonrpctypes.Response {
